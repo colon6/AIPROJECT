@@ -1,0 +1,11 @@
+The program to run is in Main.py!
+
+First, a local GUI pops up upon running this program.
+You can drag and drop your image into the window to convert.
+HEIC format does not work.
+
+To run this locally, you need to download musescore. Within musescore
+files, there is a file called mscore. You need to set that path
+in line 13.
+
+Other than that, there should be no other setup needed.
