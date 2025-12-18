@@ -1,0 +1,296 @@
+import os # to get open ai key
+import tkinter as tk # python basic gui package
+from tkinterdnd2 import DND_FILES, TkinterDnD #for drag n drop GUI
+
+import cv2 #for staff line detection
+import supervision as sv #for roboflow use
+from inference_sdk import InferenceHTTPClient  # for roboflow instant models
+
+from PIL import Image # help upload images specifically for roboflow
+from music21 import stream, note, clef, key # for adding
+
+import subprocess #to auto open musescore
+from music21 import environment
+
+import base64 # help upload image to open ai for summary
+from openai import OpenAI #to use open ai model
+
+
+
+
+# NOTE detection model
+NOTECLIENT = InferenceHTTPClient(
+    api_url="https://serverless.roboflow.com",
+    api_key="NAwT4uGnQRpX3TYEKzZt"  # Private
+)
+
+# CLEF detection model
+CLEFCLIENT = InferenceHTTPClient(
+    api_url="https://serverless.roboflow.com",
+    api_key="cZMvwm7YGihuwzjvwVjb"  # Private
+)
+
+# KEY SIGNATURE detection model
+KEYCLIENT = InferenceHTTPClient(
+    api_url="https://serverless.roboflow.com",
+    api_key="cB7Bt8Ha5Aw7XZpYiEo1"  # Private
+)
+
+# SUMMARY / ANALYSIS model
+SUMMARYCLIENT = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+
+
+# Chosen Version
+NOTE_MODEL_ID = "acc-project/12"
+CLEF_MODEL_ID = "clef-and-time-signature-detectio-amsju/2"
+KEY_MODEL_ID = "key-signature-detector-v60qc/3"
+
+
+#for Music 21, duration of each class is defined
+duration_map = {
+    "Whole note": 4.0,
+    "Half note": 2.0,
+    "Quarter note": 1.0,
+    "Eighth note": 0.5,
+    "Sixteenth note": 0.25
+}
+
+#how to define key signature
+def get_key_signature(key_detections):
+    #key_detections is an object that has bounding boxes,
+    # labels, a nd confidences for sharps, flats, and naturals
+
+    #checks array of confidence levels, if nothing there, then default to C
+    if len(key_detections.confidence) == 0:
+        return key.KeySignature(0)  # C major / A minor, no sharps or flats
+
+    #gets class names defined in roboflow
+    class_names = key_detections.data["class_name"]
+
+    #count the number of flats or sharps, going through the detected classes
+    # and counting
+    sharps = sum(1 for c in class_names if "sharp" in c.lower())
+    flats  = sum(1 for c in class_names if "flat" in c.lower())
+
+    # fifths gets the actual number that corresponds to the scale with the key
+    fifths = sharps - flats
+
+    # limits fifths to be within 7 or fewer accidentals
+    fifths = max(-7, min(7, fifths))
+
+    #returns number that corresponds to key signature
+    return key.KeySignature(fifths)
+
+
+
+# This function returns the detected clef, but defaults to treble if one is not found
+def get_clef(clef_detections):
+    # clef_detections is an object that has bounding boxes,
+    # labels, and confidences for clefs
+
+    #checks array of confidence levels, if nothing there, then default to treble
+    if len(clef_detections.confidence) == 0:
+        return "treble"
+
+    #finds the detection that has the highest confidence, argma returns index of
+    # detection with the highest conf
+    idx = clef_detections.confidence.argmax()
+    clef_name = clef_detections.data["class_name"][idx].lower()
+
+
+    if "bass" in clef_name:
+        return "bass"
+    return "treble"
+
+
+#uses OpenCV, takes in image path
+def detect_staff_lines(image_path):
+
+    #cv2.imread loads image, and .grayscale makes it lack color
+    img = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+    #.threshhold makes it black and white, pixels with 128+ are now 0, 127- are 255
+    _, img_bin = cv2.threshold(img, 128, 255, cv2.THRESH_BINARY_INV)
+
+    #noise removing
+    horizontal_size = img.shape[1] // 15
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (horizontal_size, 1))
+    horizontal = cv2.erode(img_bin, kernel)
+    horizontal = cv2.dilate(horizontal, kernel)
+
+    #finds staff lines
+    contours, _ = cv2.findContours(horizontal, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    #returns coords for a staff line(1 uses y coord) and sorts lines top to bottom
+    ys = sorted([cv2.boundingRect(c)[1] for c in contours])
+
+    #groups lines into groups of 5
+    staves = []
+    for i in range(0, len(ys) - 4, 5):
+        staves.append(ys[i:i + 5])
+
+    #staves have 5 y coords, so returns lists of the 5 y coords
+    return staves
+
+
+
+def y_to_pitch(y, clef_name, staff_lines):
+    #takes in y position, clef and staff lines
+
+    #sorts the lines top to bottom
+    staff_lines = sorted(staff_lines)
+    spacing = (staff_lines[-1] - staff_lines[0]) / 4
+    bottom_line_y = staff_lines[-1]
+
+    # Bottom staffline is used as a reference and uses MIDI.
+    # The bottom line for trebl is E4
+    if clef_name == "treble":
+        base_midi = 64  # E4
+    else:
+        base_midi = 43  # G2
+
+    #calculates distance from the base note, and calculates the steps with base being 0
+    steps = round((bottom_line_y - y) / (spacing / 2))
+    midi = base_midi + steps
+
+    # returns notes in a playable range, based on piano playings
+    return max(21, min(108, midi))
+
+
+
+#main function, uses all others
+def convert_image(file_path):
+    image = Image.open(file_path)
+
+    # Run inference, returns json from roboflow
+    note_result = NOTECLIENT.infer(image, model_id=NOTE_MODEL_ID)
+    clef_result = CLEFCLIENT.infer(image, model_id=CLEF_MODEL_ID)
+    key_result = KEYCLIENT.infer(image, model_id=KEY_MODEL_ID)
+
+    #makes json into the xy coords, confidence scores, and the class names
+    note_detections = sv.Detections.from_inference(note_result)
+    clef_detections = sv.Detections.from_inference(clef_result)
+    key_detections = sv.Detections.from_inference(key_result)
+
+    #runs the functions that decide which clef and key are found
+    detected_clef = get_clef(clef_detections)
+    detected_key = get_key_signature(key_detections)
+
+    #runs the function to find staff lines, if they cannot see , then quits
+    staves = detect_staff_lines(file_path)
+    if not staves:
+        status_label.config(text="No staff lines detected")
+        return
+
+    #assumes one staff
+    staff_lines = staves[0]
+
+    #makes an object that can have the elements appended to it
+    s = stream.Stream()
+    #adds clef object
+    s.append(clef.BassClef() if detected_clef == "bass" else clef.TrebleClef())
+    #adds key object
+    s.append(detected_key)
+
+    #list of detected notes
+    note_durations = note_detections.data.get('class_name', [])
+
+    #loops through the notes
+    for dur, bbox in zip(note_durations, note_detections.xyxy):
+        if dur not in duration_map:
+            continue
+
+        #find the notehead
+        y_center = (bbox[1] + bbox[3]) / 2
+        midi_pitch = y_to_pitch(y_center, detected_clef, staff_lines)
+
+        # makes the pitch attached to the musical length, and then appends it to the stream
+        n = note.Note(midi=midi_pitch, quarterLength=duration_map[dur])
+        s.append(n)
+
+
+    #writes stream to a musescore file
+    out_file = "music_sheet_output.musicxml"
+    s.write("musicxml", fp=out_file)
+
+    #automatically opens musescore for easy editing
+    subprocess.run(["open", "-a", "MuseScore 4", out_file], check=False)
+    status_label.config(text="MuseScore opened")
+
+
+#for summary
+def analyze_image(image_path):
+    with open(image_path, "rb") as f:
+        image_bytes = f.read()
+
+    image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+
+    response = SUMMARYCLIENT.responses.create(
+        model="gpt-4.1-mini",
+        #prompt
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            "Analyze this sheet music image and give a short summary:\n"
+                            "- Clef (treble, bass, etc)\n"
+                            "- Key signature\n"
+                            "- Time signature\n"
+                            "- Musical complexity (beginner / intermediate / advanced)\n"
+                            "- Use one sentence explaining to complexity\n\n"
+                            "Be concise."
+                        )
+                    },
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{image_b64}"
+                    }
+                ]
+            }
+        ]
+    )
+
+    return response.output_text
+
+
+#function that happens when an image is dropped.
+def on_drop(event):
+    file_path = event.data.strip('{}')
+    if os.path.isfile(file_path):
+        status_label.config(text="Processing…")
+        root.update()
+
+        summary = analyze_image(file_path)
+        status_label.config(text=summary)
+
+        #call the actual function that is to happen when an image is dropped. All other functions happen within convert_image
+        convert_image(file_path)
+
+
+
+# UI
+root = TkinterDnD.Tk()
+root.title("Handwritten Music → MusicXML")
+root.geometry("400x250")
+root.configure(bg="dark goldenrod")
+
+label = tk.Label(
+    root,
+    text="Drop handwritten music image here",
+    width=40,
+    height=10,
+    bg="light goldenrod",
+    relief="groove"
+)
+label.pack(pady=20)
+
+label.drop_target_register(DND_FILES)
+#function that happens when an image is dropped
+label.dnd_bind('<<Drop>>', on_drop)
+
+status_label = tk.Label(root, text="", fg="green", bg="white")
+status_label.pack()
+
+root.mainloop()
